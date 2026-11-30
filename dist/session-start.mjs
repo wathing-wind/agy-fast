@@ -648,10 +648,33 @@ function formatSessionStartCompatNotice(compat) {
   const hostLabel = formatHostLabel(compat.identity);
   return `[agy-fast compat] host=${hostLabel} | apply_edits.edits (lazy call_mcp_tool mode): pass as JSON array string (not native array) to avoid call_mcp_tool [] drops.`;
 }
-function getConfigPath(env = process.env) {
-  const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os.homedir() : env.HOME || env.USERPROFILE || os.homedir();
-  const cacheDir = custom ? path2.resolve(custom) : path2.join(home, ".gemini", "cache", "agy-fast");
+function getEnvValue(env, key, platform = process.platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function getConfigPath(env = process.env, platform = process.platform) {
+  const custom = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (custom) {
+    return path2.join(path2.resolve(custom), "config.json");
+  }
+  let home;
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    const drive = getEnvValue(env, "HOMEDRIVE", platform)?.trim();
+    const homePath = getEnvValue(env, "HOMEPATH", platform)?.trim();
+    const driveHome = drive && homePath ? `${drive}${homePath}` : "";
+    home = userProfile || driveHome || getEnvValue(env, "HOME", platform)?.trim() || os.homedir();
+  } else {
+    home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  }
+  const cacheDir = path2.join(home, ".gemini", "cache", "agy-fast");
   return path2.join(cacheDir, "config.json");
 }
 async function readSavedEditsFormat(env = process.env) {

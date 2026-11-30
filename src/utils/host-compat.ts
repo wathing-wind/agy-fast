@@ -472,13 +472,45 @@ export function formatHostSummary(compat: ResolvedHostCompat): string {
   return `${hostLabel} -> apply_edits.edits=${compat.editsFormat} (${detail})`;
 }
 
-function getConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home =
-    process.platform === "win32"
-      ? env.USERPROFILE || env.HOME || os.homedir()
-      : env.HOME || env.USERPROFILE || os.homedir();
-  const cacheDir = custom ? path.resolve(custom) : path.join(home, ".gemini", "cache", "agy-fast");
+function getEnvValue(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const direct = env[key];
+  if (direct !== undefined) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return undefined;
+}
+
+export function getConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const custom = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (custom) {
+    return path.join(path.resolve(custom), "config.json");
+  }
+  let home: string;
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    const drive = getEnvValue(env, "HOMEDRIVE", platform)?.trim();
+    const homePath = getEnvValue(env, "HOMEPATH", platform)?.trim();
+    const driveHome = drive && homePath ? `${drive}${homePath}` : "";
+    home =
+      userProfile ||
+      driveHome ||
+      getEnvValue(env, "HOME", platform)?.trim() ||
+      os.homedir();
+  } else {
+    home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  }
+  const cacheDir = path.join(home, ".gemini", "cache", "agy-fast");
   return path.join(cacheDir, "config.json");
 }
 

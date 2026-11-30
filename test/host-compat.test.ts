@@ -9,6 +9,7 @@ import {
   detectHostIdentity,
   formatHostSummary,
   formatSessionStartCompatNotice,
+  getConfigPath,
   parseHostOverride,
   parseHostSemver,
   readSavedEditsFormat,
@@ -210,5 +211,71 @@ describe("host-compat version & surface controller", () => {
     } finally {
       await fs.rm(tmpCache, { recursive: true, force: true });
     }
+  });
+
+  it("resolves config.json with Windows HOMEDRIVE+HOMEPATH fallback between USERPROFILE and HOME", () => {
+    const suffix = path.join(".gemini", "cache", "agy-fast", "config.json");
+
+    // AGY_FAST_CACHE_DIR wins on all platforms (including case-insensitive lookup on win32)
+    assert.equal(
+      getConfigPath({ agy_fast_cache_dir: "/tmp/custom-cache", USERPROFILE: "C:\\Users\\Up" }, "win32"),
+      path.join(path.resolve("/tmp/custom-cache"), "config.json"),
+    );
+
+    // win32 precedence: USERPROFILE > HOMEDRIVE+HOMEPATH > HOME
+    assert.equal(
+      getConfigPath(
+        {
+          USERPROFILE: "C:\\Users\\Primary",
+          HOMEDRIVE: "D:",
+          HOMEPATH: "\\Users\\DriveHome",
+          HOME: "E:\\Users\\Home",
+        },
+        "win32",
+      ),
+      path.join("C:\\Users\\Primary", suffix),
+    );
+    assert.equal(
+      getConfigPath(
+        {
+          USERPROFILE: "   ",
+          HOMEDRIVE: "D:",
+          HOMEPATH: "\\Users\\DriveHome",
+          HOME: "E:\\Users\\Home",
+        },
+        "win32",
+      ),
+      path.join("D:\\Users\\DriveHome", suffix),
+    );
+    // Case-insensitive HOMEDRIVE/HOMEPATH keys on win32
+    assert.equal(
+      getConfigPath(
+        {
+          homedrive: "C:",
+          homepath: "\\Users\\Lower",
+          HOME: "E:\\Users\\Home",
+        },
+        "win32",
+      ),
+      path.join("C:\\Users\\Lower", suffix),
+    );
+    // Incomplete HOMEDRIVE/HOMEPATH falls through to HOME
+    assert.equal(
+      getConfigPath(
+        {
+          HOMEDRIVE: "C:",
+          HOMEPATH: "   ",
+          HOME: "E:\\Users\\FallbackHome",
+        },
+        "win32",
+      ),
+      path.join("E:\\Users\\FallbackHome", suffix),
+    );
+
+    // POSIX precedence: HOME > USERPROFILE
+    assert.equal(
+      getConfigPath({ HOME: "/home/alice", USERPROFILE: "/home/other" }, "linux"),
+      path.join("/home/alice", suffix),
+    );
   });
 });
