@@ -2358,6 +2358,7 @@ var SPILL_DEFAULT_MIN_BODY_CHARS = 400;
 var SPILL_DEFAULT_MIN_BODY_BYTES = 400;
 var SPILL_HARD_MIN_CONTENT_BYTES = 120;
 var SPILL_MAX_FOOTER_SHARE = 0.35;
+var SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 var SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
 var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
 function getEnvValue(env, key, platform = process.platform) {
@@ -2373,8 +2374,8 @@ function getEnvValue(env, key, platform = process.platform) {
 }
 function isSpillEnabled(env = process.env, platform = process.platform) {
   const raw = getEnvValue(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
-  if (!raw) return true;
-  return !DISABLED_VALUES.has(raw);
+  if (raw) return !DISABLED_VALUES.has(raw);
+  return readSpillConfigEnabled(env, platform);
 }
 function getPrivateHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
@@ -2476,6 +2477,72 @@ function verifyRealDir(dirPath, platform, checkOwner) {
     return true;
   } catch {
     return false;
+  }
+}
+function readSpillConfigEnabled(env, platform) {
+  const paths = resolveSpillPaths(env, platform);
+  if (!paths) return true;
+  const ownedCacheDirs = paths.strictDirs.slice(0, -1);
+  for (const dir of ownedCacheDirs) {
+    if (!verifyRealDir(dir, platform, true)) return true;
+  }
+  let realCacheDir;
+  try {
+    realCacheDir = fs2.realpathSync(paths.cacheDir);
+  } catch {
+    return true;
+  }
+  if (!verifyRealDir(realCacheDir, platform, true)) return true;
+  const configPath = path3.join(realCacheDir, "config.json");
+  let st;
+  try {
+    st = fs2.lstatSync(configPath);
+  } catch {
+    return true;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
+    return true;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return true;
+  let fd;
+  try {
+    const noFollow = platform !== "win32" && typeof fs2.constants.O_NOFOLLOW === "number" ? fs2.constants.O_NOFOLLOW : 0;
+    fd = fs2.openSync(configPath, fs2.constants.O_RDONLY | noFollow);
+    const fdStat = fs2.fstatSync(fd);
+    if (!fdStat.isFile() || !isOwnedByCurrentUser(fdStat, platform) || fdStat.size > SPILL_CONFIG_MAX_BYTES) {
+      return true;
+    }
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const n = fs2.readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > SPILL_CONFIG_MAX_BYTES) return true;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return true;
+    }
+    const spillVal = parsed.spill;
+    if (spillVal === false) return false;
+    if (typeof spillVal === "string") {
+      const normalized = spillVal.trim().toLowerCase();
+      if (DISABLED_VALUES.has(normalized)) return false;
+    }
+    return true;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs2.closeSync(fd);
+      } catch {
+      }
+    }
   }
 }
 function ensureSafeSpillDir(paths, platform) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -24,6 +24,14 @@ const SUPPORTED_MCP_CONFIG_HOSTS = [
   "antigravity",
 ];
 const MAX_LOCAL_RULE_BYTES = 256 * 1024;
+const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
+const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
+const SPILL_SCAN_MAX_ENTRIES = 200;
+const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
+const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
+const STAGING_DIR_RE = /^staging-\d+-\d+$/;
+const CACHE_TMP_FILE_RE = /^(?:config|update-state)\.json\.tmp\.\d+\.\d+(?:\.\d+)?$/;
+const INSTALL_STATE_TMP_RE = /^update-state\.json\.tmp\.\d+\.\d+(?:\.\d+)?$/;
 
 const RUNTIME_FILES = [
   "plugin.json",
@@ -121,18 +129,198 @@ async function readJsonSafe(filePath) {
   }
 }
 
+function getEnvValue(env, key, platform = process.platform) {
+  const direct = env[key];
+  if (direct !== undefined) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return undefined;
+}
+
+function hasUnsafeControlChars(p) {
+  return p.includes("\n") || p.includes("\r") || p.includes("\0");
+}
+
+function getPrivateHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValue(env, "HOMEPATH", platform);
+    const driveHome = drive && homePath ? `${drive}${homePath}`.trim() : "";
+    if (driveHome) return driveHome;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+  } else {
+    const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+    if (home) return home;
+  }
+  try {
+    const fallback = os.homedir()?.trim();
+    return fallback || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSpillCachePaths(env = process.env, platform = process.platform) {
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (customCache) {
+    if (hasUnsafeControlChars(customCache)) return null;
+    const cacheDir = path.resolve(customCache);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+  }
+
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (geminiHome) {
+    if (hasUnsafeControlChars(geminiHome)) return null;
+    const base = path.resolve(geminiHome);
+    const cacheParent = path.join(base, "cache");
+    const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+  }
+
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path.join(path.resolve(home), ".gemini");
+  const cacheParent = path.join(base, "cache");
+  const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+  const spillDir = path.join(cacheDir, "spills");
+  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+}
+
+function parseSpillFlagValue(raw) {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  if (normalized === "on" || normalized === "true" || normalized === "1") return true;
+  if (normalized === "off" || normalized === "false" || normalized === "0") return false;
+  return null;
+}
+
+function parseSpillConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (!normalized) return null;
+    if (SPILL_DISABLED_VALUES.has(normalized)) return false;
+    if (
+      normalized === "1" ||
+      normalized === "on" ||
+      normalized === "true" ||
+      normalized === "yes"
+    ) {
+      return true;
+    }
+  }
+  return null;
+}
+
+function isOwnedByCurrentUser(st) {
+  if (process.platform === "win32") return true;
+  if (typeof process.getuid !== "function") return true;
+  return st.uid === process.getuid();
+}
+
+function formatSpillByteSize(bytes) {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? Math.trunc(bytes) : 0;
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
+  return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDisplayPath(rawPath) {
+  const home = getPrivateHomeDir(process.env, process.platform);
+  if (!home) return rawPath;
+  const resolvedHome = path.resolve(home);
+  const resolvedPath = path.resolve(rawPath);
+  if (toComparePath(resolvedPath) === toComparePath(resolvedHome)) {
+    return "~";
+  }
+  const homePrefix = resolvedHome.endsWith(path.sep)
+    ? resolvedHome
+    : `${resolvedHome}${path.sep}`;
+  if (toComparePath(resolvedPath).startsWith(toComparePath(homePrefix))) {
+    return `~${path.sep}${resolvedPath.slice(homePrefix.length)}`;
+  }
+  return resolvedPath;
+}
+
+async function readSafeCacheConfigJson(safeCacheDir) {
+  const configPath = path.join(safeCacheDir, "config.json");
+  const st = await lstatSafe(configPath);
+  if (!st || st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st)) {
+    return null;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) {
+    return null;
+  }
+  const noFollow =
+    process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number"
+      ? fsConstants.O_NOFOLLOW
+      : 0;
+  let fh;
+  try {
+    fh = await fs.open(configPath, fsConstants.O_RDONLY | noFollow);
+    const fdStat = await fh.stat();
+    if (
+      !fdStat.isFile() ||
+      !isOwnedByCurrentUser(fdStat) ||
+      fdStat.size > SPILL_CONFIG_MAX_BYTES
+    ) {
+      return null;
+    }
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(scratch, 0, scratch.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+}
+
 async function writeUpdaterConfigFile(patch) {
   const cacheDir = getUpdaterCacheDir();
+  const cacheStat = await lstatSafe(cacheDir);
+  if (cacheStat && (cacheStat.isSymbolicLink() || !cacheStat.isDirectory())) {
+    throw new Error(
+      `Refusing to write agy-fast config: cache path ${cacheDir} is a symlink or not a directory.`,
+    );
+  }
   const cfgPath = path.join(cacheDir, "config.json");
-  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 });
   const existing = (await readJsonSafe(cfgPath)) || {};
   const merged = { ...existing, ...patch };
   const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+  await fs.writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
   try {
     await fs.rename(tmpPath, cfgPath);
   } catch {
     try {
+      const cfgStat = await lstatSafe(cfgPath);
+      if (cfgStat?.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlinked config file: ${cfgPath}`);
+      }
       await fs.copyFile(tmpPath, cfgPath);
     } finally {
       await fs.rm(tmpPath, { force: true }).catch(() => {});
@@ -161,6 +349,8 @@ function parseArgs(argv) {
   let repoUrl = "";
   let editsFormat = "";
   let toolLoading = "";
+  let spill = null;
+  let purge = false;
   let mcpHost = "";
   let mcpToolsRaw = null;
   let schemaCompat = "";
@@ -235,6 +425,24 @@ function parseArgs(argv) {
         );
       }
       toolLoading = args[++i].toLowerCase();
+    } else if (a === "--spill" || a.startsWith("--spill=")) {
+      const isEq = a.startsWith("--spill=");
+      const next = isEq ? a.slice("--spill=".length) : args[i + 1];
+      if (!next || (!isEq && next.startsWith("-"))) {
+        throw new Error(
+          "Missing value after --spill (expected: on | off | true | false | 1 | 0)",
+        );
+      }
+      if (!isEq) i++;
+      const parsedSpill = parseSpillFlagValue(next);
+      if (parsedSpill === null) {
+        throw new Error(
+          `Invalid value after --spill '${next}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      spill = parsedSpill;
+    } else if (a === "--purge") {
+      purge = true;
     } else if (a === "--host" || a.startsWith("--host=")) {
       const next = a.startsWith("--host=") ? a.slice("--host=".length) : args[i + 1];
       if (!next || (!a.startsWith("--host=") && next.startsWith("-"))) {
@@ -334,6 +542,8 @@ function parseArgs(argv) {
     repoUrl,
     editsFormat,
     toolLoading,
+    spill,
+    purge,
     mcpHost,
     mcpToolsRaw,
     schemaCompat,
@@ -374,6 +584,8 @@ Options:
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
+  --purge                       (uninstall) Also remove agy-fast private cache, config, and spill files
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
@@ -1519,6 +1731,138 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   };
 }
 
+async function inspectSpillCache(nowMs = Date.now()) {
+  const paths = resolveSpillCachePaths(process.env, process.platform);
+  const rawEnv = getEnvValue(process.env, "AGY_FAST_SPILL", process.platform)?.trim() || "";
+  const result = {
+    enabled: true,
+    source: "default",
+    envValue: null,
+    cacheDir: paths?.cacheDir ?? null,
+    spillDir: paths?.spillDir ?? null,
+    fileCount: 0,
+    totalBytes: 0,
+    expiredCount: 0,
+    orphanedStagingCount: 0,
+    truncatedScan: false,
+    unsafePath: false,
+  };
+
+  let cacheDirExists = false;
+  let safeCacheDir = null;
+  if (paths) {
+    const ownedCacheDirs = paths.strictDirs.slice(0, -1);
+    let allSafe = true;
+    for (const dir of ownedCacheDirs) {
+      const st = await lstatSafe(dir);
+      if (!st) {
+        allSafe = false;
+        break;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st)) {
+        result.unsafePath = true;
+        allSafe = false;
+        break;
+      }
+    }
+    if (allSafe) {
+      try {
+        const realCache = await fs.realpath(paths.cacheDir);
+        const realSt = await lstatSafe(realCache);
+        if (
+          realSt &&
+          !realSt.isSymbolicLink() &&
+          realSt.isDirectory() &&
+          isOwnedByCurrentUser(realSt)
+        ) {
+          cacheDirExists = true;
+          safeCacheDir = realCache;
+        } else {
+          result.unsafePath = true;
+        }
+      } catch {
+        cacheDirExists = false;
+      }
+    }
+  }
+
+  if (rawEnv) {
+    result.enabled = !SPILL_DISABLED_VALUES.has(rawEnv.toLowerCase());
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else if (cacheDirExists && safeCacheDir) {
+    const cfg = await readSafeCacheConfigJson(safeCacheDir);
+    const cfgVal = cfg ? parseSpillConfigValue(cfg.spill) : null;
+    if (cfgVal !== null) {
+      result.enabled = cfgVal;
+      result.source = "config";
+    }
+  }
+
+  if (!cacheDirExists || !safeCacheDir || !paths) {
+    return result;
+  }
+
+  try {
+    const cacheEntries = await fs.readdir(safeCacheDir);
+    const boundedCacheEntries = cacheEntries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+    for (const name of boundedCacheEntries) {
+      if (!STAGING_DIR_RE.test(name)) continue;
+      const st = await lstatSafe(path.join(safeCacheDir, name));
+      if (st && !st.isSymbolicLink() && st.isDirectory() && isOwnedByCurrentUser(st)) {
+        result.orphanedStagingCount++;
+      }
+    }
+  } catch {
+    // Strictly read-only fail-open
+  }
+
+  const spillDirPath = path.join(safeCacheDir, "spills");
+  const spillDirStat = await lstatSafe(spillDirPath);
+  if (!spillDirStat) {
+    return result;
+  }
+  if (
+    spillDirStat.isSymbolicLink() ||
+    !spillDirStat.isDirectory() ||
+    !isOwnedByCurrentUser(spillDirStat)
+  ) {
+    result.unsafePath = true;
+    return result;
+  }
+
+  try {
+    const realSpill = await fs.realpath(spillDirPath);
+    if (
+      toComparePath(path.dirname(realSpill)) !== toComparePath(safeCacheDir) ||
+      path.basename(realSpill) !== "spills"
+    ) {
+      result.unsafePath = true;
+      return result;
+    }
+    const entries = await fs.readdir(realSpill);
+    if (entries.length > SPILL_SCAN_MAX_ENTRIES) {
+      result.truncatedScan = true;
+    }
+    const boundedEntries = entries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+    const cutoffMs = nowMs - SPILL_TTL_MS;
+    for (const name of boundedEntries) {
+      if (!SPILL_FILENAME_RE.test(name)) continue;
+      const st = await lstatSafe(path.join(realSpill, name));
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      result.fileCount++;
+      result.totalBytes += st.size;
+      if (st.mtimeMs < cutoffMs) {
+        result.expiredCount++;
+      }
+    }
+  } catch {
+    // Strictly read-only fail-open
+  }
+
+  return result;
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const nodeVer = checkNodeVersion();
   const hasRg = hasCommand("rg", ["--version"]);
@@ -1535,6 +1879,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     hookLatencyMs: null,
     hookBytes: null,
     agyValidated: null,
+    spillCache: null,
     localStorage: null,
     hostHygiene: null,
   };
@@ -1627,6 +1972,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       )
     : [];
   report.isolatedProfiles = isolatedProfiles;
+  report.spillCache = await inspectSpillCache();
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
     : null;
@@ -1663,6 +2009,35 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(
       `  - SessionStart: ${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`,
     );
+    const sc = report.spillCache;
+    if (sc) {
+      const spillParts = [];
+      if (sc.source === "env") {
+        spillParts.push(`env AGY_FAST_SPILL=${sc.envValue}`);
+      } else if (sc.source === "config" && !sc.enabled) {
+        spillParts.push("config.json");
+      }
+      const countLabel = sc.truncatedScan ? `${sc.fileCount}+` : `${sc.fileCount}`;
+      const fileWord = sc.fileCount === 1 ? "file" : "files";
+      if (sc.fileCount > 0) {
+        spillParts.push(`${countLabel} ${fileWord}, ${formatSpillByteSize(sc.totalBytes)}`);
+      } else {
+        spillParts.push("0 files");
+      }
+      if (sc.expiredCount > 0) {
+        spillParts.push(`${sc.expiredCount} expired >24h`);
+      }
+      if (sc.orphanedStagingCount > 0) {
+        spillParts.push(`${sc.orphanedStagingCount} orphaned staging dir(s)`);
+      }
+      if (sc.unsafePath) {
+        spillParts.push("unsafe/symlink cache path skipped");
+      }
+      if (sc.spillDir && (sc.enabled || sc.fileCount > 0 || sc.orphanedStagingCount > 0)) {
+        spillParts.push(`dir: ${formatDisplayPath(sc.spillDir)}`);
+      }
+      console.log(`  - Spill cache : ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})`);
+    }
     const availCmp = updaterState.availableVersion
       ? compareSemverSimple(updaterState.availableVersion, installedVersion)
       : null;
@@ -1938,7 +2313,8 @@ async function runInstall(opts) {
     opts.channel ||
     opts.repoUrl ||
     opts.editsFormat ||
-    opts.toolLoading
+    opts.toolLoading ||
+    opts.spill !== null
   ) {
     const patch = {};
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
@@ -1947,6 +2323,7 @@ async function runInstall(opts) {
     if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+    if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch);
   }
 
@@ -1976,6 +2353,7 @@ async function runConfig(opts) {
   if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
   if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
   if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+  if (opts.spill !== null) patch.spill = opts.spill;
 
   let cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   let cfg;
@@ -2013,6 +2391,10 @@ async function runConfig(opts) {
     console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
     console.log(`  - editsFormat       : ${cfg.editsFormat || "auto"}`);
     console.log(`  - toolLoading       : ${cfg.toolLoading || "eager"}`);
+    const spillCfgVal = parseSpillConfigValue(cfg.spill);
+    console.log(
+      `  - spill             : ${spillCfgVal === false ? "off" : "on (save >8.8 KB tool outputs to private cache)"}`,
+    );
     if (appliedToolLoadingNote) {
       console.log(`  ${appliedToolLoadingNote}`);
     }
@@ -2065,12 +2447,19 @@ async function runUpdate(opts) {
     );
   }
 
-  if (opts.autoUpdate || opts.intervalHours !== null || opts.editsFormat || opts.toolLoading) {
+  if (
+    opts.autoUpdate ||
+    opts.intervalHours !== null ||
+    opts.editsFormat ||
+    opts.toolLoading ||
+    opts.spill !== null
+  ) {
     const patch = {};
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+    if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch);
   }
 
@@ -2270,6 +2659,389 @@ async function runUpdate(opts) {
   }
 }
 
+async function checkSafeCacheDirForCleanup(cacheDir, strictDirs) {
+  if (!cacheDir || hasUnsafeControlChars(cacheDir)) {
+    return { exists: false, safe: false, reason: "invalid cache path" };
+  }
+  const resolved = path.resolve(cacheDir);
+  if (path.dirname(resolved) === resolved) {
+    return { exists: true, safe: false, reason: "filesystem root" };
+  }
+  const dirsToCheck = strictDirs && strictDirs.length > 0 ? strictDirs : [resolved];
+  for (const dir of dirsToCheck) {
+    const st = await lstatSafe(dir);
+    if (!st) {
+      return { exists: false, safe: false, reason: "not-found" };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { exists: true, safe: false, reason: `symlink or non-directory (${dir})` };
+    }
+    if (!isOwnedByCurrentUser(st)) {
+      return { exists: true, safe: false, reason: `not owned by current user (${dir})` };
+    }
+  }
+  let realCache;
+  try {
+    realCache = await fs.realpath(resolved);
+  } catch {
+    return { exists: false, safe: false, reason: "not-found" };
+  }
+  if (path.dirname(realCache) === realCache) {
+    return { exists: true, safe: false, reason: "filesystem root" };
+  }
+  const cacheCmp = toComparePath(realCache);
+  const realRepo = await canonicalizeExistingPath(REPO_ROOT);
+  const repoCmp = toComparePath(realRepo);
+  if (cacheCmp === repoCmp || isStrictAncestorPath(cacheCmp, repoCmp)) {
+    return { exists: true, safe: false, reason: "repository or ancestor directory" };
+  }
+  const homeCandidates = new Set([getHomeDir(), getPrivateHomeDir()].filter(Boolean));
+  for (const home of homeCandidates) {
+    const realHome = await canonicalizeExistingPath(home);
+    const homeCmp = toComparePath(realHome);
+    if (cacheCmp === homeCmp || isStrictAncestorPath(cacheCmp, homeCmp)) {
+      return { exists: true, safe: false, reason: "home or ancestor directory" };
+    }
+  }
+  const realTmp = await canonicalizeExistingPath(os.tmpdir());
+  if (cacheCmp === toComparePath(realTmp)) {
+    return { exists: true, safe: false, reason: "temp root directory" };
+  }
+  return { exists: true, safe: true, realCache };
+}
+
+async function unlinkFileSafe(filePath) {
+  try {
+    await fs.unlink(filePath);
+  } catch (err) {
+    if (err?.code === "EPERM" || err?.code === "EACCES") {
+      await fs.chmod(filePath, 0o600).catch(() => {});
+      await fs.unlink(filePath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+async function removeRealDirSafely(dirPath, expectedParentRealPath, maxDepth = 16) {
+  const result = { fullyRemoved: false, removedFiles: 0, removedBytes: 0 };
+  if (maxDepth < 0) return result;
+  const st = await lstatSafe(dirPath);
+  if (!st || st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st)) {
+    return result;
+  }
+  let realDir;
+  try {
+    realDir = await fs.realpath(dirPath);
+  } catch {
+    return result;
+  }
+  if (toComparePath(path.dirname(realDir)) !== toComparePath(expectedParentRealPath)) {
+    return result;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(realDir);
+  } catch {
+    return result;
+  }
+  let allChildrenRemoved = true;
+  for (const name of entries) {
+    const childPath = path.join(realDir, name);
+    const childStat = await lstatSafe(childPath);
+    if (!childStat) continue;
+    if (childStat.isSymbolicLink()) {
+      allChildrenRemoved = false;
+      continue;
+    }
+    if (childStat.isDirectory()) {
+      const sub = await removeRealDirSafely(childPath, realDir, maxDepth - 1);
+      result.removedFiles += sub.removedFiles;
+      result.removedBytes += sub.removedBytes;
+      if (!sub.fullyRemoved) allChildrenRemoved = false;
+    } else if (childStat.isFile()) {
+      if (!isOwnedByCurrentUser(childStat)) {
+        allChildrenRemoved = false;
+        continue;
+      }
+      try {
+        await unlinkFileSafe(childPath);
+        result.removedFiles++;
+        result.removedBytes += childStat.size;
+      } catch {
+        allChildrenRemoved = false;
+      }
+    } else {
+      allChildrenRemoved = false;
+    }
+  }
+  if (allChildrenRemoved) {
+    try {
+      await fs.rmdir(realDir);
+      result.fullyRemoved = true;
+    } catch {
+      result.fullyRemoved = false;
+    }
+  }
+  return result;
+}
+
+async function verifyRealSubdir(parentRealPath, childName) {
+  const childPath = path.join(parentRealPath, childName);
+  const st = await lstatSafe(childPath);
+  if (!st) return { exists: false, safe: false, realPath: null };
+  if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st)) {
+    return { exists: true, safe: false, realPath: null };
+  }
+  try {
+    const realChild = await fs.realpath(childPath);
+    if (
+      toComparePath(path.dirname(realChild)) !== toComparePath(parentRealPath) ||
+      toComparePath(path.basename(realChild)) !== toComparePath(childName)
+    ) {
+      return { exists: true, safe: false, realPath: null };
+    }
+    return { exists: true, safe: true, realPath: realChild };
+  } catch {
+    return { exists: true, safe: false, realPath: null };
+  }
+}
+
+async function cleanupPerInstallUpdaterState(statePath, updaterCacheDir, updaterStrictDirs) {
+  const check = await checkSafeCacheDirForCleanup(updaterCacheDir, updaterStrictDirs);
+  if (!check.exists || !check.safe) {
+    return;
+  }
+  const realCache = check.realCache;
+  const stateDir = path.dirname(path.resolve(statePath));
+  const resolvedCache = path.resolve(updaterCacheDir);
+
+  if (toComparePath(stateDir) === toComparePath(resolvedCache)) {
+    for (const fileName of ["update-state.json", "update.lock"]) {
+      const filePath = path.join(realCache, fileName);
+      const st = await lstatSafe(filePath);
+      if (st && !st.isSymbolicLink() && st.isFile() && isOwnedByCurrentUser(st)) {
+        await unlinkFileSafe(filePath).catch(() => {});
+      }
+    }
+    return;
+  }
+
+  const installsParent = path.dirname(stateDir);
+  const installKey = path.basename(stateDir);
+  if (
+    toComparePath(path.dirname(installsParent)) !== toComparePath(resolvedCache) ||
+    path.basename(installsParent) !== "installs" ||
+    !/^[0-9a-f]{16}$/.test(installKey)
+  ) {
+    return;
+  }
+
+  const installsCheck = await verifyRealSubdir(realCache, "installs");
+  if (!installsCheck.safe || !installsCheck.realPath) return;
+
+  const hashCheck = await verifyRealSubdir(installsCheck.realPath, installKey);
+  if (!hashCheck.safe || !hashCheck.realPath) return;
+
+  for (const fileName of ["update-state.json", "update.lock"]) {
+    const filePath = path.join(hashCheck.realPath, fileName);
+    const st = await lstatSafe(filePath);
+    if (st && !st.isSymbolicLink() && st.isFile() && isOwnedByCurrentUser(st)) {
+      await unlinkFileSafe(filePath).catch(() => {});
+    }
+  }
+  await fs.rmdir(hashCheck.realPath).catch(() => {});
+  await fs.rmdir(installsCheck.realPath).catch(() => {});
+}
+
+async function purgeCacheDirSafely(cacheDir, strictDirs) {
+  const res = {
+    cacheDir,
+    existed: false,
+    safe: true,
+    unsafeReason: "",
+    removedFiles: 0,
+    removedSpillFiles: 0,
+    removedStagingDirs: 0,
+    removedBytes: 0,
+    removedCacheDir: false,
+    preservedEntries: [],
+    skippedUnsafe: [],
+  };
+
+  const check = await checkSafeCacheDirForCleanup(cacheDir, strictDirs);
+  if (!check.exists) {
+    return res;
+  }
+  res.existed = true;
+  if (!check.safe) {
+    res.safe = false;
+    res.unsafeReason = check.reason;
+    return res;
+  }
+
+  const realCache = check.realCache;
+
+  // 1. Inside cacheDir/spills: delete ONLY non-symlink regular spill files matching SPILL_FILENAME_RE
+  const spillsCheck = await verifyRealSubdir(realCache, "spills");
+  if (spillsCheck.exists) {
+    if (!spillsCheck.safe || !spillsCheck.realPath) {
+      res.skippedUnsafe.push("spills");
+    } else {
+      const entries = await fs.readdir(spillsCheck.realPath).catch(() => []);
+      for (const name of entries) {
+        const entryPath = path.join(spillsCheck.realPath, name);
+        const st = await lstatSafe(entryPath);
+        if (!st) continue;
+        if (!SPILL_FILENAME_RE.test(name)) {
+          res.preservedEntries.push(`spills/${name}`);
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st)) {
+          res.skippedUnsafe.push(`spills/${name}`);
+          continue;
+        }
+        try {
+          await unlinkFileSafe(entryPath);
+          res.removedFiles++;
+          res.removedSpillFiles++;
+          res.removedBytes += st.size;
+        } catch {
+          res.skippedUnsafe.push(`spills/${name}`);
+        }
+      }
+      await fs.rmdir(spillsCheck.realPath).catch(() => {});
+    }
+  }
+
+  // 2. Inside cacheDir/installs: delete ONLY non-symlink update-state.json & update.lock inside real subdirs
+  const installsCheck = await verifyRealSubdir(realCache, "installs");
+  if (installsCheck.exists) {
+    if (!installsCheck.safe || !installsCheck.realPath) {
+      res.skippedUnsafe.push("installs");
+    } else {
+      const subNames = await fs.readdir(installsCheck.realPath).catch(() => []);
+      for (const subName of subNames) {
+        const subCheck = await verifyRealSubdir(installsCheck.realPath, subName);
+        if (!subCheck.exists) continue;
+        if (!subCheck.safe || !subCheck.realPath) {
+          res.skippedUnsafe.push(`installs/${subName}`);
+          continue;
+        }
+        const subEntries = await fs.readdir(subCheck.realPath).catch(() => []);
+        for (const entryName of subEntries) {
+          const entryPath = path.join(subCheck.realPath, entryName);
+          const st = await lstatSafe(entryPath);
+          if (!st) continue;
+          const isAllowedStateFile =
+            entryName === "update-state.json" ||
+            entryName === "update.lock" ||
+            INSTALL_STATE_TMP_RE.test(entryName);
+          if (!isAllowedStateFile) {
+            res.preservedEntries.push(`installs/${subName}/${entryName}`);
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st)) {
+            res.skippedUnsafe.push(`installs/${subName}/${entryName}`);
+            continue;
+          }
+          try {
+            await unlinkFileSafe(entryPath);
+            res.removedFiles++;
+            res.removedBytes += st.size;
+          } catch {
+            res.skippedUnsafe.push(`installs/${subName}/${entryName}`);
+          }
+        }
+        await fs.rmdir(subCheck.realPath).catch(() => {});
+      }
+      await fs.rmdir(installsCheck.realPath).catch(() => {});
+    }
+  }
+
+  // 3. Inside cacheDir: delete ONLY strictly allowlisted config/state/lock/tmp files and real staging-* dirs
+  const topEntries = await fs.readdir(realCache).catch(() => []);
+  for (const name of topEntries) {
+    if (name === "spills" || name === "installs") continue;
+    const entryPath = path.join(realCache, name);
+    const st = await lstatSafe(entryPath);
+    if (!st) continue;
+    const isAllowedFile =
+      name === "config.json" ||
+      name === "update-state.json" ||
+      name === "update.lock" ||
+      CACHE_TMP_FILE_RE.test(name);
+    if (isAllowedFile) {
+      if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st)) {
+        res.skippedUnsafe.push(name);
+        continue;
+      }
+      try {
+        await unlinkFileSafe(entryPath);
+        res.removedFiles++;
+        res.removedBytes += st.size;
+      } catch {
+        res.skippedUnsafe.push(name);
+      }
+    } else if (STAGING_DIR_RE.test(name)) {
+      if (st.isSymbolicLink() || !st.isDirectory() || !isOwnedByCurrentUser(st)) {
+        res.skippedUnsafe.push(name);
+        continue;
+      }
+      const stagingRes = await removeRealDirSafely(entryPath, realCache);
+      res.removedFiles += stagingRes.removedFiles;
+      res.removedBytes += stagingRes.removedBytes;
+      if (stagingRes.fullyRemoved) {
+        res.removedStagingDirs++;
+      } else {
+        res.skippedUnsafe.push(name);
+      }
+    } else {
+      res.preservedEntries.push(name);
+    }
+  }
+
+  // 4. Remove cacheDir ONLY if completely empty
+  try {
+    await fs.rmdir(realCache);
+    res.removedCacheDir = true;
+  } catch {
+    res.removedCacheDir = false;
+  }
+
+  return res;
+}
+
+async function printRetainedCacheHintIfAny(updaterCacheDir, updaterStrictDirs) {
+  const spillInfo = await inspectSpillCache();
+  let hasConfigJson = false;
+  const check = await checkSafeCacheDirForCleanup(updaterCacheDir, updaterStrictDirs);
+  if (check.exists && check.safe) {
+    const cfgStat = await lstatSafe(path.join(check.realCache, "config.json"));
+    if (cfgStat && !cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+      hasConfigJson = true;
+    }
+  }
+  if (
+    spillInfo.fileCount === 0 &&
+    !hasConfigJson &&
+    spillInfo.orphanedStagingCount === 0
+  ) {
+    return;
+  }
+  const displayDir =
+    spillInfo.fileCount > 0 && spillInfo.cacheDir ? spillInfo.cacheDir : updaterCacheDir;
+  const extraParts = [];
+  if (hasConfigJson) extraParts.push("config.json");
+  if (spillInfo.orphanedStagingCount > 0) {
+    extraParts.push(`${spillInfo.orphanedStagingCount} orphaned staging dir(s)`);
+  }
+  const extraNote = extraParts.length > 0 ? `; ${extraParts.join(", ")}` : "";
+  console.log(
+    `Retained agy-fast cache at ${displayDir} (${spillInfo.fileCount} spill file(s), ${formatSpillByteSize(spillInfo.totalBytes)}${extraNote}); re-run 'uninstall --purge' to remove.`,
+  );
+}
+
 async function runUninstall(opts) {
   const resolvedDst = path.resolve(opts.targetDir);
   const dstStat = await lstatSafe(resolvedDst);
@@ -2284,74 +3056,152 @@ async function runUninstall(opts) {
     }
   }
 
-  if (!dstStat && existingIsolated.length === 0) {
-    if (!opts.quiet) {
-      console.log(`Nothing to remove (${resolvedDst} does not exist).`);
+  // Compute statePath BEFORE removing resolvedDst so symlink targets hash identically to updater-core.ts.
+  const statePath = await getUpdaterStatePath(resolvedDst);
+  const updaterCacheDir = getUpdaterCacheDir();
+  const updaterStrictDirs = process.env.AGY_FAST_CACHE_DIR?.trim()
+    ? [updaterCacheDir]
+    : [path.dirname(updaterCacheDir), updaterCacheDir];
+
+  const hadInstalledTarget = Boolean(dstStat) || existingIsolated.length > 0;
+
+  if (hadInstalledTarget) {
+    const resolvedSrc = await fs.realpath(REPO_ROOT);
+    const srcCompare = toComparePath(resolvedSrc);
+    const hasSrcDir = await pathExists(path.join(resolvedSrc, "src"));
+
+    const guardTarget = async (targetPath, stat) => {
+      if (!stat.isSymbolicLink()) {
+        const targetCompare = toComparePath(await fs.realpath(targetPath));
+        if (srcCompare === targetCompare && hasSrcDir) {
+          throw new Error(
+            `Refusing to delete the active source repository at ${targetPath}. Remove it manually if desired.`,
+          );
+        }
+        if (isStrictAncestorPath(targetCompare, srcCompare)) {
+          throw new Error(
+            `Refusing to delete ${targetPath}: target is an ancestor directory of ${resolvedSrc}.`,
+          );
+        }
+      }
+      await assertRemovableTarget(targetPath, stat);
+    };
+
+    if (dstStat) {
+      await guardTarget(resolvedDst, dstStat);
+    }
+    for (const { isolated, stat } of existingIsolated) {
+      await guardTarget(isolated.pluginDir, stat);
+    }
+
+    if (dstStat && hasCommand("agy", ["--version"]) && !opts.skipEnable && isGlobalTarget) {
+      spawnCliSync("agy", ["plugin", "disable", PLUGIN_NAME], {
+        stdio: "ignore",
+        timeout: 10_000,
+      });
+    }
+
+    for (const { isolated, stat } of existingIsolated) {
+      try {
+        await removeTargetPath(isolated.pluginDir, stat, { quiet: opts.quiet });
+      } catch (err) {
+        if (isLockedTargetError(err)) {
+          throw formatLockedTargetError(isolated.pluginDir, err);
+        }
+        throw err;
+      }
+      if (!opts.quiet) {
+        console.log(`Removed agy-fast from ${isolated.pluginDir} (${isolated.label})`);
+      }
+    }
+
+    if (dstStat) {
+      try {
+        await removeTargetPath(resolvedDst, dstStat, { quiet: opts.quiet });
+      } catch (err) {
+        if (isLockedTargetError(err)) {
+          throw formatLockedTargetError(resolvedDst, err);
+        }
+        throw err;
+      }
+      if (!opts.quiet) {
+        console.log(`Removed agy-fast from ${resolvedDst}`);
+      }
+    }
+  }
+
+  if (opts.purge) {
+    const purgeTargets = [];
+    const seenKeys = new Set();
+    const addPurgeTarget = (cacheDir, strictDirs) => {
+      if (!cacheDir || hasUnsafeControlChars(cacheDir)) return;
+      const resolved = path.resolve(cacheDir);
+      const key = toComparePath(resolved);
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      purgeTargets.push({ cacheDir: resolved, strictDirs });
+    };
+    addPurgeTarget(updaterCacheDir, updaterStrictDirs);
+    const spillPaths = resolveSpillCachePaths(process.env, process.platform);
+    if (spillPaths) {
+      addPurgeTarget(spillPaths.cacheDir, spillPaths.strictDirs.slice(0, -1));
+    }
+
+    let anyCacheActivity = false;
+    for (const target of purgeTargets) {
+      const purgeRes = await purgeCacheDirSafely(target.cacheDir, target.strictDirs);
+      if (!purgeRes.existed) continue;
+      anyCacheActivity = true;
+      if (!opts.quiet) {
+        if (!purgeRes.safe) {
+          console.warn(
+            `Warning: refused to purge ${target.cacheDir} (${purgeRes.unsafeReason}); no cache files were deleted.`,
+          );
+          continue;
+        }
+        if (
+          purgeRes.removedFiles > 0 ||
+          purgeRes.removedStagingDirs > 0 ||
+          purgeRes.removedCacheDir
+        ) {
+          const summaryParts = [];
+          if (purgeRes.removedFiles > 0) {
+            summaryParts.push(`${purgeRes.removedFiles} file(s)`);
+          }
+          if (purgeRes.removedStagingDirs > 0) {
+            summaryParts.push(`${purgeRes.removedStagingDirs} staging dir(s)`);
+          }
+          if (purgeRes.removedBytes > 0) {
+            summaryParts.push(formatSpillByteSize(purgeRes.removedBytes));
+          }
+          const detail = summaryParts.length > 0 ? ` (${summaryParts.join(", ")})` : "";
+          console.log(`Purged agy-fast cache at ${target.cacheDir}${detail}.`);
+        }
+        const retained = [...purgeRes.preservedEntries, ...purgeRes.skippedUnsafe];
+        if (retained.length > 0) {
+          const shown = retained.slice(0, 6).join(", ");
+          const suffix = retained.length > 6 ? `, +${retained.length - 6} more` : "";
+          console.log(
+            `Preserved non-agy-fast or unsafe entries in ${target.cacheDir}: ${shown}${suffix}`,
+          );
+        }
+      }
+    }
+
+    if (!hadInstalledTarget && !anyCacheActivity && !opts.quiet) {
+      console.log(`Nothing to remove (${resolvedDst} does not exist; no agy-fast cache found).`);
     }
     return;
   }
 
-  const resolvedSrc = await fs.realpath(REPO_ROOT);
-  const srcCompare = toComparePath(resolvedSrc);
-  const hasSrcDir = await pathExists(path.join(resolvedSrc, "src"));
-
-  const guardTarget = async (targetPath, stat) => {
-    if (!stat.isSymbolicLink()) {
-      const targetCompare = toComparePath(await fs.realpath(targetPath));
-      if (srcCompare === targetCompare && hasSrcDir) {
-        throw new Error(
-          `Refusing to delete the active source repository at ${targetPath}. Remove it manually if desired.`,
-        );
-      }
-      if (isStrictAncestorPath(targetCompare, srcCompare)) {
-        throw new Error(
-          `Refusing to delete ${targetPath}: target is an ancestor directory of ${resolvedSrc}.`,
-        );
-      }
-    }
-    await assertRemovableTarget(targetPath, stat);
-  };
-
-  if (dstStat) {
-    await guardTarget(resolvedDst, dstStat);
-  }
-  for (const { isolated, stat } of existingIsolated) {
-    await guardTarget(isolated.pluginDir, stat);
+  if (hadInstalledTarget) {
+    await cleanupPerInstallUpdaterState(statePath, updaterCacheDir, updaterStrictDirs);
+  } else if (!opts.quiet) {
+    console.log(`Nothing to remove (${resolvedDst} does not exist).`);
   }
 
-  if (dstStat && hasCommand("agy", ["--version"]) && !opts.skipEnable && isGlobalTarget) {
-    spawnCliSync("agy", ["plugin", "disable", PLUGIN_NAME], {
-      stdio: "ignore",
-      timeout: 10_000,
-    });
-  }
-
-  for (const { isolated, stat } of existingIsolated) {
-    try {
-      await removeTargetPath(isolated.pluginDir, stat, { quiet: opts.quiet });
-    } catch (err) {
-      if (isLockedTargetError(err)) {
-        throw formatLockedTargetError(isolated.pluginDir, err);
-      }
-      throw err;
-    }
-    if (!opts.quiet) {
-      console.log(`Removed agy-fast from ${isolated.pluginDir} (${isolated.label})`);
-    }
-  }
-
-  if (dstStat) {
-    try {
-      await removeTargetPath(resolvedDst, dstStat, { quiet: opts.quiet });
-    } catch (err) {
-      if (isLockedTargetError(err)) {
-        throw formatLockedTargetError(resolvedDst, err);
-      }
-      throw err;
-    }
-    if (!opts.quiet) {
-      console.log(`Removed agy-fast from ${resolvedDst}`);
-    }
+  if (!opts.quiet) {
+    await printRetainedCacheHintIfAny(updaterCacheDir, updaterStrictDirs);
   }
 }
 
@@ -2583,6 +3433,10 @@ async function main() {
     throw new Error(
       "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
     );
+  }
+
+  if (opts.purge && opts.command !== "uninstall") {
+    throw new Error("--purge is only supported with the 'uninstall' command.");
   }
 
   switch (opts.command) {

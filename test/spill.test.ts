@@ -14,6 +14,7 @@ import {
   truncateWithByteNotice,
 } from "../src/utils/output-filter.js";
 import {
+  SPILL_CONFIG_MAX_BYTES,
   SPILL_FILENAME_RE,
   SPILL_MAX_FILE_BYTES,
   SPILL_MAX_FILES,
@@ -702,6 +703,135 @@ describe("spill-on-overflow (Issue #80)", () => {
       assert.equal(ss.status, 0, ss.stderr);
       assert.equal(fs.existsSync(path.join(cacheDir, "spills")), false);
       assert.deepEqual(await listSpillFiles(cacheDir), []);
+    });
+  });
+
+  it("respects persisted config.json spill setting with env precedence and strict anti-symlink/size/fail-open guards", async () => {
+    await withIsolatedSpillEnv(async ({ rootDir, cacheDir }) => {
+      await fsp.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+      const configPath = path.join(cacheDir, "config.json");
+
+      // 1. Default without config.json -> enabled
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }), true);
+
+      // 2. Persisted boolean false disables spill end-to-end (no spills dir created)
+      await fsp.writeFile(configPath, JSON.stringify({ spill: false }), "utf8");
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }), false);
+      assert.equal(
+        writeSpillFile({
+          tool: "run_checks",
+          rawContent: "must not spill when disabled in config.json",
+          env: { AGY_FAST_CACHE_DIR: cacheDir },
+        }),
+        null,
+      );
+      const disabledRun = await runChecks({
+        outputMode: "full",
+        commands: [{ name: "cfg-off", command: `${nodeBin} -e "console.log('C'.repeat(12000))"` }],
+      });
+      assert.equal(disabledRun.isError, false);
+      assert.equal(extractSpillPath(disabledRun.text), null);
+      assert.equal(fs.existsSync(path.join(cacheDir, "spills")), false);
+
+      // 3. String falsey variants in config.json also disable; truthy/boolean true re-enables
+      for (const val of ["off", "OFF", "0", "false", "no", " NO "]) {
+        await fsp.writeFile(configPath, JSON.stringify({ spill: val }), "utf8");
+        assert.equal(
+          isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }),
+          false,
+          `expected config.json spill=${JSON.stringify(val)} to disable`,
+        );
+      }
+      for (const val of [true, "on", "1", "true", "yes", null, 123, "unknown"]) {
+        await fsp.writeFile(configPath, JSON.stringify({ spill: val }), "utf8");
+        assert.equal(
+          isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }),
+          true,
+          `expected config.json spill=${JSON.stringify(val)} to enable/fail-open`,
+        );
+      }
+
+      // 4. Env AGY_FAST_SPILL strictly takes precedence over config.json in both directions
+      await fsp.writeFile(configPath, JSON.stringify({ spill: false }), "utf8");
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir, AGY_FAST_SPILL: "1" }), true);
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir, AGY_FAST_SPILL: "on" }), true);
+      const envOverrideWrite = writeSpillFile({
+        tool: "run_checks",
+        rawContent: "env overrides config.json false\n",
+        env: { AGY_FAST_CACHE_DIR: cacheDir, AGY_FAST_SPILL: "1" },
+      });
+      assert.ok(envOverrideWrite);
+      await fsp.writeFile(configPath, JSON.stringify({ spill: true }), "utf8");
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir, AGY_FAST_SPILL: "0" }), false);
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir, AGY_FAST_SPILL: "off" }), false);
+
+      // 5. GEMINI_HOME config.json resolution
+      const gemHome = path.join(rootDir, "gem-cfg-home");
+      const gemCache = path.join(gemHome, "cache", "agy-fast");
+      await fsp.mkdir(gemCache, { recursive: true, mode: 0o700 });
+      await fsp.writeFile(path.join(gemCache, "config.json"), JSON.stringify({ spill: false }), "utf8");
+      assert.equal(isSpillEnabled({ GEMINI_HOME: gemHome }), false);
+      assert.equal(isSpillEnabled({ GEMINI_HOME: gemHome, AGY_FAST_SPILL: "on" }), true);
+
+      // 6. Adversarial: oversized (>64 KiB) or malformed/non-object config.json fails open to true
+      const oversizedPayload = JSON.stringify({
+        spill: false,
+        pad: "x".repeat(SPILL_CONFIG_MAX_BYTES + 2048),
+      });
+      assert.ok(Buffer.byteLength(oversizedPayload, "utf8") > SPILL_CONFIG_MAX_BYTES);
+      await fsp.writeFile(configPath, oversizedPayload, "utf8");
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }), true);
+
+      for (const badJson of ["{not valid json", "[]", "false", '"off"']) {
+        await fsp.writeFile(configPath, badJson, "utf8");
+        assert.equal(
+          isSpillEnabled({ AGY_FAST_CACHE_DIR: cacheDir }),
+          true,
+          `expected malformed/non-object config.json (${badJson}) to fail open`,
+        );
+      }
+
+      // 7. Adversarial: directory named config.json fails open to true
+      const dirCfgCache = path.join(rootDir, "dir-cfg-cache");
+      await fsp.mkdir(path.join(dirCfgCache, "config.json"), { recursive: true });
+      assert.equal(isSpillEnabled({ AGY_FAST_CACHE_DIR: dirCfgCache }), true);
+
+      // 8. Adversarial: symlinked config.json or symlinked cacheDir MUST be ignored (fail-open to true)
+      const extCfgDir = path.join(rootDir, "ext-cfg");
+      await fsp.mkdir(extCfgDir, { recursive: true });
+      const extCfgFile = path.join(extCfgDir, "config.json");
+      await fsp.writeFile(extCfgFile, JSON.stringify({ spill: false }), "utf8");
+
+      const symFileCache = path.join(rootDir, "sym-file-cache");
+      await fsp.mkdir(symFileCache, { recursive: true });
+      let fileSymlinkOk = true;
+      try {
+        await fsp.symlink(extCfgFile, path.join(symFileCache, "config.json"));
+      } catch {
+        fileSymlinkOk = false;
+      }
+      if (fileSymlinkOk) {
+        assert.equal(
+          isSpillEnabled({ AGY_FAST_CACHE_DIR: symFileCache }),
+          true,
+          "symlinked config.json MUST be ignored and fail open to true",
+        );
+      }
+
+      const symDirCache = path.join(rootDir, "sym-dir-cache");
+      let dirSymlinkOk = true;
+      try {
+        await fsp.symlink(extCfgDir, symDirCache, process.platform === "win32" ? "junction" : "dir");
+      } catch {
+        dirSymlinkOk = false;
+      }
+      if (dirSymlinkOk) {
+        assert.equal(
+          isSpillEnabled({ AGY_FAST_CACHE_DIR: symDirCache }),
+          true,
+          "symlinked cacheDir MUST be ignored and fail open to true",
+        );
+      }
     });
   });
 });

@@ -13,6 +13,7 @@ export const SPILL_DEFAULT_MIN_BODY_CHARS = 400;
 export const SPILL_DEFAULT_MIN_BODY_BYTES = 400;
 export const SPILL_HARD_MIN_CONTENT_BYTES = 120;
 export const SPILL_MAX_FOOTER_SHARE = 0.35;
+export const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 
 /** Strictly linear O(N) filename matcher for rotation (skips unrelated files). */
 export const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
@@ -40,8 +41,8 @@ export function isSpillEnabled(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   const raw = getEnvValue(env, "AGY_FAST_SPILL", platform)?.trim().toLowerCase();
-  if (!raw) return true;
-  return !DISABLED_VALUES.has(raw);
+  if (raw) return !DISABLED_VALUES.has(raw);
+  return readSpillConfigEnabled(env, platform);
 }
 
 function getPrivateHomeDir(
@@ -184,6 +185,90 @@ function verifyRealDir(
     return true;
   } catch {
     return false;
+  }
+}
+
+function readSpillConfigEnabled(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
+  const paths = resolveSpillPaths(env, platform);
+  if (!paths) return true;
+
+  // Verify every owned cache directory up to cacheDir is a real directory owned by current user.
+  const ownedCacheDirs = paths.strictDirs.slice(0, -1);
+  for (const dir of ownedCacheDirs) {
+    if (!verifyRealDir(dir, platform, true)) return true;
+  }
+
+  let realCacheDir: string;
+  try {
+    realCacheDir = fs.realpathSync(paths.cacheDir);
+  } catch {
+    return true;
+  }
+  if (!verifyRealDir(realCacheDir, platform, true)) return true;
+
+  const configPath = path.join(realCacheDir, "config.json");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(configPath);
+  } catch {
+    return true;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
+    return true;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return true;
+
+  let fd: number | undefined;
+  try {
+    const noFollow =
+      platform !== "win32" && typeof fs.constants.O_NOFOLLOW === "number"
+        ? fs.constants.O_NOFOLLOW
+        : 0;
+    fd = fs.openSync(configPath, fs.constants.O_RDONLY | noFollow);
+    const fdStat = fs.fstatSync(fd);
+    if (
+      !fdStat.isFile() ||
+      !isOwnedByCurrentUser(fdStat, platform) ||
+      fdStat.size > SPILL_CONFIG_MAX_BYTES
+    ) {
+      return true;
+    }
+
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const n = fs.readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > SPILL_CONFIG_MAX_BYTES) return true;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return true;
+    }
+    const spillVal = (parsed as Record<string, unknown>).spill;
+    if (spillVal === false) return false;
+    if (typeof spillVal === "string") {
+      const normalized = spillVal.trim().toLowerCase();
+      if (DISABLED_VALUES.has(normalized)) return false;
+    }
+    return true;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
   }
 }
 

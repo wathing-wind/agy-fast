@@ -1140,4 +1140,374 @@ describe("installer", () => {
       await fs.rm(hygWs, { recursive: true, force: true });
     }
   });
+
+  it("persists --spill on|off across config/install/update, enforces env precedence, and surfaces read-only spill/staging visibility in doctor", async () => {
+    const spillHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-spill-cfg-"));
+    try {
+      const cacheDir = path.join(spillHome, ".gemini", "cache", "agy-fast");
+      const spillsDir = path.join(cacheDir, "spills");
+      const cfgPath = path.join(cacheDir, "config.json");
+      const env = makeIsolatedEnv(spillHome, { AGY_FAST_AUTO_UPDATE: "off" });
+      delete env.AGY_FAST_CACHE_DIR;
+      delete env.AGY_FAST_SPILL;
+
+      // 1. Default config displays spill: on
+      const defaultCfgOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(defaultCfgOut, /spill\s+: on \(save >8\.8 KB tool outputs to private cache\)/);
+
+      // 2. Install with --spill=off persists boolean false and reflects in doctor & config
+      const instOffOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--spill=off"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(instOffOut, /Spill cache\s+: off \(config\.json; 0 files\)/);
+      const savedOff = JSON.parse(await fs.readFile(cfgPath, "utf8")) as { spill?: unknown };
+      assert.strictEqual(savedOff.spill, false);
+
+      const cfgOffOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(cfgOffOut, /spill\s+: off$/m);
+
+      // 3. Normalized boolean aliases (1/true/on/0/false/off) work in config and update
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "1"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, true);
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--skip-version", "9.9.9", "--spill", "false"],
+        { env, encoding: "utf8" },
+      );
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, false);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill=true"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.strictEqual(JSON.parse(await fs.readFile(cfgPath, "utf8")).spill, true);
+
+      // 4. Seed real spill files (2 fresh + 1 expired >24h), unrelated file, symlinked spill, and staging dirs
+      await fs.mkdir(spillsDir, { recursive: true, mode: 0o700 });
+      const fresh1 = path.join(spillsDir, "spill-1750000000001-run_checks-aaaaaaaaaaaa.txt");
+      const fresh2 = path.join(spillsDir, "spill-1750000000002-batch_search-bbbbbbbbbbbb.txt");
+      const expired1 = path.join(spillsDir, "spill-1700000000003-apply_edits-cccccccccccc.txt");
+      const unrelated = path.join(spillsDir, "notes.txt");
+      await fs.writeFile(fresh1, "a".repeat(2048), "utf8");
+      await fs.writeFile(fresh2, "b".repeat(1024), "utf8");
+      await fs.writeFile(expired1, "c".repeat(1024), "utf8");
+      await fs.writeFile(unrelated, "unrelated user note", "utf8");
+      const expiredDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      await fs.utimes(expired1, expiredDate, expiredDate);
+
+      const staging1 = path.join(cacheDir, "staging-12345-1700000000000");
+      const staging2 = path.join(cacheDir, "staging-67890-1700000000001");
+      await fs.mkdir(staging1, { recursive: true });
+      await fs.mkdir(staging2, { recursive: true });
+
+      const extTarget = path.join(spillHome, "ext-spill-target.txt");
+      await fs.writeFile(extTarget, "z".repeat(4096), "utf8");
+      await fs
+        .symlink(extTarget, path.join(spillsDir, "spill-1750000000004-run_checks-dddddddddddd.txt"))
+        .catch(() => {});
+      await fs
+        .symlink(
+          spillHome,
+          path.join(cacheDir, "staging-99999-1700000000002"),
+          process.platform === "win32" ? "junction" : "dir",
+        )
+        .catch(() => {});
+
+      const docOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(
+        docOut,
+        /Spill cache\s+: on \(3 files, 4\.0 KB; 1 expired >24h; 2 orphaned staging dir\(s\); dir: ~[/\\]\.gemini[/\\]cache[/\\]agy-fast[/\\]spills\)/,
+      );
+
+      // Strictly read-only: expired file, unrelated file, and staging dirs remain untouched
+      assert.equal((await fs.stat(expired1)).size, 1024);
+      assert.equal(await fs.readFile(unrelated, "utf8"), "unrelated user note");
+      assert.ok((await fs.stat(staging1)).isDirectory());
+
+      // 5. Env AGY_FAST_SPILL overrides config.json in doctor output
+      const docEnvOff = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: { ...env, AGY_FAST_SPILL: "0" },
+        encoding: "utf8",
+      });
+      assert.match(docEnvOff, /Spill cache\s+: off \(env AGY_FAST_SPILL=0; 3 files, 4\.0 KB/);
+
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+        env,
+        encoding: "utf8",
+      });
+      const docEnvOn = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: { ...env, AGY_FAST_SPILL: "1" },
+        encoding: "utf8",
+      });
+      assert.match(docEnvOn, /Spill cache\s+: on \(env AGY_FAST_SPILL=1; 3 files, 4\.0 KB/);
+
+      // 6. GEMINI_HOME precedence in doctor spill visibility
+      const gemHome = path.join(spillHome, "iso-gem");
+      const gemSpills = path.join(gemHome, "cache", "agy-fast", "spills");
+      await fs.mkdir(gemSpills, { recursive: true });
+      await fs.writeFile(
+        path.join(gemSpills, "spill-1750000000010-run_checks-1234567890ab.txt"),
+        "g".repeat(512),
+        "utf8",
+      );
+      const docGem = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env: { ...env, GEMINI_HOME: gemHome },
+        encoding: "utf8",
+      });
+      assert.match(docGem, /Spill cache\s+: on \(1 file, 512 B; dir: .*iso-gem[/\\]cache[/\\]agy-fast[/\\]spills\)/);
+
+      // 7. Invalid --spill values and cross-command --purge fail fast
+      for (const badArgs of [
+        ["config", "--spill"],
+        ["config", "--spill", "maybe"],
+        ["config", "--spill=invalid"],
+      ]) {
+        assert.throws(() => {
+          execFileSync(process.execPath, [INSTALL_SCRIPT, ...badArgs], { env, stdio: "pipe" });
+        }, /--spill/);
+      }
+      for (const cmd of ["install", "doctor", "config", "update"]) {
+        assert.throws(
+          () =>
+            execFileSync(process.execPath, [INSTALL_SCRIPT, cmd, "--purge"], {
+              env,
+              stdio: "pipe",
+            }),
+          /--purge is only supported with the 'uninstall' command/,
+        );
+      }
+    } finally {
+      await fs.rm(spillHome, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans per-install updater state on uninstall, supports safe uninstall --purge, and defends against symlink/unrelated-file traps", async () => {
+    const purgeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-purge-"));
+    try {
+      const cacheDir = path.join(purgeHome, ".gemini", "cache", "agy-fast");
+      const spillsDir = path.join(cacheDir, "spills");
+      const env = makeIsolatedEnv(purgeHome, { AGY_FAST_AUTO_UPDATE: "off" });
+      delete env.AGY_FAST_CACHE_DIR;
+      delete env.AGY_FAST_SPILL;
+
+      // 1. Two custom installs: uninstalling targetA cleans ONLY targetA's installs/<hashA>/ state & lock
+      const targetA = path.join(purgeHome, "proj-a", ".agents", "plugins", "agy-fast");
+      const targetB = path.join(purgeHome, "proj-b", ".agents", "plugins", "agy-fast");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", targetA, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", targetB, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      // Use real updater via --skip-version to materialize installs/<hash>/update-state.json for both
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--target", targetA, "--skip-version", "9.9.1"],
+        { env, encoding: "utf8" },
+      );
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "update", "--target", targetB, "--skip-version", "9.9.2"],
+        { env, encoding: "utf8" },
+      );
+      const installsDir = path.join(cacheDir, "installs");
+      const hashDirsBefore = (await fs.readdir(installsDir)).sort();
+      assert.equal(hashDirsBefore.length, 2);
+      // Seed update.lock inside both per-install dirs + config.json + spill file
+      for (const h of hashDirsBefore) {
+        await fs.writeFile(path.join(installsDir, h, "update.lock"), "123\n", "utf8");
+      }
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--spill", "off"], {
+        env,
+        encoding: "utf8",
+      });
+      await fs.mkdir(spillsDir, { recursive: true, mode: 0o700 });
+      const spillA = path.join(spillsDir, "spill-1750000000100-run_checks-111111111111.txt");
+      await fs.writeFile(spillA, "s".repeat(2048), "utf8");
+
+      const unAOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--target", targetA, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(unAOut, /Removed agy-fast/);
+      assert.match(
+        unAOut,
+        /Retained agy-fast cache at .* \(1 spill file\(s\), 2\.0 KB; config\.json\); re-run 'uninstall --purge' to remove\./,
+      );
+      const hashDirsAfterA = (await fs.readdir(installsDir)).sort();
+      assert.equal(hashDirsAfterA.length, 1, "targetA's empty installs/<hash> dir must be removed");
+      // Remaining hash dir must belong to targetB (skippedVersion === "9.9.2")
+      const remainingState = JSON.parse(
+        await fs.readFile(path.join(installsDir, hashDirsAfterA[0]!, "update-state.json"), "utf8"),
+      );
+      assert.equal(remainingState.skippedVersion, "9.9.2");
+      assert.ok((await fs.stat(path.join(cacheDir, "config.json"))).isFile());
+      assert.ok((await fs.stat(spillA)).isFile());
+
+      // 2. Global uninstall without --purge cleans global update-state.json & update.lock but retains config/spills
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      const globalState = path.join(cacheDir, "update-state.json");
+      const globalLock = path.join(cacheDir, "update.lock");
+      const tmpConfig = path.join(cacheDir, "config.json.tmp.1234.1750000000000");
+      const stagingDir = path.join(cacheDir, "staging-5555-1750000000000");
+      await fs.writeFile(globalState, '{"lastCheckAt":"2026-01-01T00:00:00Z"}\n', "utf8");
+      await fs.writeFile(globalLock, "5555\n", "utf8");
+      await fs.writeFile(tmpConfig, "{}\n", "utf8");
+      await fs.mkdir(path.join(stagingDir, "nested"), { recursive: true });
+      await fs.writeFile(path.join(stagingDir, "nested", "file.txt"), "staged\n", "utf8");
+
+      const unGlobalOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(unGlobalOut, /Removed agy-fast/);
+      assert.match(unGlobalOut, /Retained agy-fast cache at .*re-run 'uninstall --purge' to remove\./);
+      await assert.rejects(fs.lstat(globalState));
+      await assert.rejects(fs.lstat(globalLock));
+      assert.ok((await fs.stat(path.join(cacheDir, "config.json"))).isFile());
+      assert.ok((await fs.stat(spillA)).isFile());
+
+      // 3. Post-uninstall `uninstall --purge` works even when plugin dir is already gone, and removes empty cacheDir
+      const purgeOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(purgeOut, /Purged agy-fast cache at/);
+      await assert.rejects(fs.lstat(cacheDir));
+
+      // Re-running uninstall --purge when both plugin and cache are absent reports nothing to remove
+      const emptyPurgeOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(emptyPurgeOut, /Nothing to remove/);
+
+      // 4. Adversarial Trap A: Unrelated user files (notes.txt) and symlinked spill file inside spills/
+      const trapCache = path.join(purgeHome, "trap-cache");
+      const trapSpills = path.join(trapCache, "spills");
+      const victimDir = path.join(purgeHome, "victim-dir");
+      await fs.mkdir(trapSpills, { recursive: true });
+      await fs.mkdir(victimDir, { recursive: true });
+      const victimSecret = path.join(victimDir, "secret.txt");
+      await fs.writeFile(victimSecret, "DO_NOT_DELETE_SECRET", "utf8");
+      const cacheNote = path.join(trapCache, "notes.txt");
+      const spillsNote = path.join(trapSpills, "notes.txt");
+      const legitSpill = path.join(trapSpills, "spill-1750000000200-run_checks-222222222222.txt");
+      const trapCfg = path.join(trapCache, "config.json");
+      await fs.writeFile(cacheNote, "keep cache note", "utf8");
+      await fs.writeFile(spillsNote, "keep spills note", "utf8");
+      await fs.writeFile(legitSpill, "delete me", "utf8");
+      await fs.writeFile(trapCfg, '{"spill":false}\n', "utf8");
+
+      const symSpillFile = path.join(trapSpills, "spill-1750000000201-run_checks-deadbeefcafe.txt");
+      let fileSymSupported = true;
+      try {
+        await fs.symlink(victimSecret, symSpillFile);
+      } catch {
+        fileSymSupported = false;
+      }
+
+      // Also plant a symlinked staging-* dir and a nested symlink inside a real staging-* dir
+      const symStaging = path.join(trapCache, "staging-7777-1750000000000");
+      const realStagingWithSym = path.join(trapCache, "staging-8888-1750000000000");
+      await fs.mkdir(realStagingWithSym, { recursive: true });
+      await fs.writeFile(path.join(realStagingWithSym, "safe.txt"), "ok", "utf8");
+      let dirSymSupported = true;
+      try {
+        const linkType = process.platform === "win32" ? "junction" : "dir";
+        await fs.symlink(victimDir, symStaging, linkType);
+        await fs.symlink(victimDir, path.join(realStagingWithSym, "evil-nested"), linkType);
+      } catch {
+        dirSymSupported = false;
+      }
+
+      const trapOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env: { ...env, AGY_FAST_CACHE_DIR: trapCache }, encoding: "utf8" },
+      );
+      assert.match(trapOut, /Preserved non-agy-fast or unsafe entries/);
+      // Legit allowlisted artifacts deleted
+      await assert.rejects(fs.lstat(legitSpill));
+      await assert.rejects(fs.lstat(trapCfg));
+      // Unrelated user files and external victim target MUST survive untouched
+      assert.equal(await fs.readFile(cacheNote, "utf8"), "keep cache note");
+      assert.equal(await fs.readFile(spillsNote, "utf8"), "keep spills note");
+      assert.equal(await fs.readFile(victimSecret, "utf8"), "DO_NOT_DELETE_SECRET");
+      if (fileSymSupported) {
+        assert.equal((await fs.lstat(symSpillFile)).isSymbolicLink(), true);
+      }
+      if (dirSymSupported) {
+        assert.equal((await fs.lstat(symStaging)).isSymbolicLink(), true);
+        assert.equal((await fs.lstat(path.join(realStagingWithSym, "evil-nested"))).isSymbolicLink(), true);
+      }
+
+      // 5. Adversarial Trap B: Symlinked spills/ dir and symlinked cacheDir itself
+      if (dirSymSupported) {
+        const linkType = process.platform === "win32" ? "junction" : "dir";
+        const victimSpill = path.join(victimDir, "spill-1750000000300-run_checks-333333333333.txt");
+        await fs.writeFile(victimSpill, "MUST_SURVIVE_SYMLINK_DIR", "utf8");
+
+        const symSpillsCache = path.join(purgeHome, "sym-spills-cache");
+        await fs.mkdir(symSpillsCache, { recursive: true });
+        await fs.symlink(victimDir, path.join(symSpillsCache, "spills"), linkType);
+        execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+          { env: { ...env, AGY_FAST_CACHE_DIR: symSpillsCache }, encoding: "utf8" },
+        );
+        assert.equal(await fs.readFile(victimSpill, "utf8"), "MUST_SURVIVE_SYMLINK_DIR");
+        assert.equal(await fs.readFile(victimSecret, "utf8"), "DO_NOT_DELETE_SECRET");
+
+        const symRootCache = path.join(purgeHome, "sym-root-cache");
+        await fs.symlink(victimDir, symRootCache, linkType);
+        const symRootRes = execFileSync(
+          process.execPath,
+          [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+          { env: { ...env, AGY_FAST_CACHE_DIR: symRootCache }, encoding: "utf8", stdio: "pipe" },
+        );
+        assert.equal(await fs.readFile(victimSpill, "utf8"), "MUST_SURVIVE_SYMLINK_DIR");
+        assert.equal(await fs.readFile(victimSecret, "utf8"), "DO_NOT_DELETE_SECRET");
+        assert.equal(typeof symRootRes, "string");
+      }
+
+      // 6. Adversarial Trap C: Refuses to purge $HOME or active REPO_ROOT even if AGY_FAST_CACHE_DIR points there
+      const homeConfigSentinel = path.join(purgeHome, "config.json");
+      await fs.writeFile(homeConfigSentinel, '{"sentinel":true}\n', "utf8");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env: { ...env, AGY_FAST_CACHE_DIR: purgeHome }, encoding: "utf8", stdio: "pipe" },
+      );
+      assert.equal(await fs.readFile(homeConfigSentinel, "utf8"), '{"sentinel":true}\n');
+    } finally {
+      await fs.rm(purgeHome, { recursive: true, force: true });
+    }
+  });
 });
