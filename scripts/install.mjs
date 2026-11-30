@@ -356,6 +356,7 @@ Commands:
   status       Check installation and run live health checks
   doctor       Alias for status
   mcp          Start standalone MCP stdio server (forwards extra args)
+  benchmark    Run offline transcript benchmark CLI (forwards extra args)
 
 Options:
   --project [dir]               Install/update <dir>/.agents/plugins/agy-fast
@@ -2567,6 +2568,24 @@ async function main() {
     }
     process.argv = [process.argv[0], mcpServerPath, ...process.argv.slice(3)];
     await import(pathToFileURL(mcpServerPath).href);
+    return;
+  }
+  if (process.argv[2] === "benchmark") {
+    const benchPath = path.join(REPO_ROOT, "dist", "benchmark.mjs");
+    if (!(await pathExists(benchPath))) {
+      throw new Error(
+        `Built benchmark CLI not found at ${benchPath}. Run 'npm run build' first.`,
+      );
+    }
+    const res = spawnSync(
+      process.execPath,
+      [benchPath, ...process.argv.slice(3)],
+      { stdio: "inherit", windowsHide: true },
+    );
+    if (res.error) {
+      throw res.error;
+    }
+    process.exitCode = res.status ?? 1;
     return;
   }
 

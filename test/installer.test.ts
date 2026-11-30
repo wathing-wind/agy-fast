@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1138,6 +1138,57 @@ describe("installer", () => {
     } finally {
       await fs.rm(hygHome, { recursive: true, force: true });
       await fs.rm(hygWs, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards the benchmark subcommand directly to dist/benchmark.mjs and preserves exit codes", async () => {
+    const helpOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "--help"], {
+      encoding: "utf8",
+    });
+    assert.match(helpOut, /^\s*benchmark\s+Run offline transcript benchmark CLI/m);
+
+    const benchHelpRes = spawnSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "benchmark", "--help"],
+      { encoding: "utf8" },
+    );
+    assert.equal(benchHelpRes.status, 0, benchHelpRes.stderr);
+    assert.match(benchHelpRes.stdout, /agy-fast benchmark analyze/);
+    assert.match(benchHelpRes.stdout, /--days <N>/);
+
+    const benchDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-inst-bench-"));
+    try {
+      const trPath = path.join(benchDir, "sample.jsonl");
+      await fs.writeFile(
+        trPath,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: new Date().toISOString(),
+          output_tokens: 123,
+          tool_calls: [],
+        }) + "\n",
+        "utf8",
+      );
+
+      const okRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "benchmark", "analyze", trPath, "--days", "7", "--json"],
+        { encoding: "utf8" },
+      );
+      assert.equal(okRes.status, 0, okRes.stderr);
+      const parsed = JSON.parse(okRes.stdout) as { sessions: number; totalOutputTokens: number };
+      assert.equal(parsed.sessions, 1);
+      assert.equal(parsed.totalOutputTokens, 123);
+
+      const badRes = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "benchmark", "analyze", trPath, "--days", "0"],
+        { encoding: "utf8" },
+      );
+      assert.equal(badRes.status, 1);
+      assert.match(badRes.stderr, /--days must be a positive integer/);
+    } finally {
+      await fs.rm(benchDir, { recursive: true, force: true });
     }
   });
 });

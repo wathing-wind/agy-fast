@@ -123,6 +123,14 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(mcpRes.status, 0, mcpRes.stderr);
     assert.deepEqual(JSON.parse(mcpRes.stdout), ["mcp", "--schema-compat=minimal"]);
 
+    const benchRes = spawnSync("sh", [localShell, "benchmark", "analyze", "--local", "--days", "7"], {
+      cwd: project,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(benchRes.status, 0, benchRes.stderr);
+    assert.deepEqual(JSON.parse(benchRes.stdout), ["benchmark", "analyze", "--local", "--days", "7"]);
+
     // Non-subcommand invocations must still default to `install`
     const flagRes = spawnSync("sh", [localShell, "--project", project], {
       cwd: project,
@@ -149,6 +157,22 @@ test("explicit and installed shell invocations forward mcp and mcp-config withou
     assert.equal(pipedInstalledRes.status, 0, pipedInstalledRes.stderr);
     assert.deepEqual(JSON.parse(pipedInstalledRes.stdout), ["mcp-config", "--quiet"]);
     assert.doesNotMatch(pipedInstalledRes.stderr, /REMOTE_CLONE_ATTEMPT/);
+
+    const pipedBenchRes = spawnSync("sh", ["-s", "--", "benchmark", "compare", "--surfaces", "--days", "7"], {
+      cwd: project,
+      env,
+      input: source,
+      encoding: "utf8",
+    });
+    assert.equal(pipedBenchRes.status, 0, pipedBenchRes.stderr);
+    assert.deepEqual(JSON.parse(pipedBenchRes.stdout), [
+      "benchmark",
+      "compare",
+      "--surfaces",
+      "--days",
+      "7",
+    ]);
+    assert.doesNotMatch(pipedBenchRes.stderr, /REMOTE_CLONE_ATTEMPT/);
   });
 });
 

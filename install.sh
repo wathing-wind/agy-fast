@@ -31,7 +31,7 @@ fi
 
 HAS_SUBCMD=0
 case "${1:-}" in
-  install|update|config|mcp|mcp-config|uninstall|status|doctor|-h|--help)
+  install|update|config|mcp|mcp-config|benchmark|uninstall|status|doctor|-h|--help)
     HAS_SUBCMD=1
     ;;
 esac
